@@ -101,6 +101,10 @@ object BubbleUniformity {
      * Sample the outward ring: every line-quad corner (falling back to the
      * axis-aligned bounds corners when the region has no usable quads), scaled
      * past the point-set center by [ringScale] and clamped to image edges.
+     *
+     * Zero-area quads (a dot, a line with no height) contribute no ring points:
+     * sampling four copies of the same pixel would make the mean distance 0 and
+     * report a degenerate box as a uniform bubble.
      */
     private fun sampleRing(
         pixels: IntArray,
@@ -111,12 +115,23 @@ object BubbleUniformity {
     ): IntArray {
         val source = ArrayList<Pt>()
         for (line in region.lines) {
-            if (line.quad.size >= 4) {
-                source.add(line.quad[0])
-                source.add(line.quad[1])
-                source.add(line.quad[2])
-                source.add(line.quad[3])
+            if (line.quad.size < 4) continue
+            val q = line.quad
+            var minX = q[0].x
+            var maxX = q[0].x
+            var minY = q[0].y
+            var maxY = q[0].y
+            for (i in 1..3) {
+                if (q[i].x < minX) minX = q[i].x
+                if (q[i].x > maxX) maxX = q[i].x
+                if (q[i].y < minY) minY = q[i].y
+                if (q[i].y > maxY) maxY = q[i].y
             }
+            if (maxX <= minX || maxY <= minY) continue
+            source.add(q[0])
+            source.add(q[1])
+            source.add(q[2])
+            source.add(q[3])
         }
         if (source.isEmpty()) {
             if (region.x1 <= region.x0 || region.y1 <= region.y0) return IntArray(0)

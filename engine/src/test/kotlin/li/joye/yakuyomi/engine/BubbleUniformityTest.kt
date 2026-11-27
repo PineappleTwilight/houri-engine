@@ -65,5 +65,17 @@ class BubbleUniformityTest {
         assertFalse(BubbleUniformity.classify(IntArray(10), 10, 10, region(1f, 1f, 5f, 5f)))
         val dot = region(5f, 5f, 5f, 5f) // 零面積：無有效環點
         assertFalse(BubbleUniformity.classify(px, 10, 10, dot))
+        assertEquals(null, BubbleUniformity.meanColor(px, 10, 10, dot))
+    }
+
+    @Test fun zeroAreaQuad_isSkippedWhenAnotherLineIsUsable() {
+        val px = solid(20, 20, 0xFFFFFFFF.toInt())
+        val dot = TextLine(listOf(Pt(5f, 5f), Pt(5f, 5f), Pt(5f, 5f), Pt(5f, 5f)), 1f)
+        val line = TextLine(
+            listOf(Pt(10f, 10f), Pt(11f, 10f), Pt(11f, 11f), Pt(10f, 11f)),
+            1f,
+        )
+        val mixed = TextRegion(listOf(dot, line), "h")
+        assertTrue(BubbleUniformity.classify(px, 20, 20, mixed))
     }
 }
