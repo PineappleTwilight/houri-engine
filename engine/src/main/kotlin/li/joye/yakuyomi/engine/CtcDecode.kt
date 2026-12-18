@@ -21,7 +21,8 @@ internal object CtcDecode {
      *
      * Class 0 is the CTC blank and is never emitted. A run of the same class collapses to one
      * character; a run split by a blank re-emits. The returned probability is the mean per-character
-     * log-softmax, so it is comparable across lines of the same model.
+     * probability (log-softmax of the logits, or the normalised value itself when the graph already
+     * ends in softmax), so it is comparable across lines of the same model.
      */
     fun greedy(
         arr: FloatArray,
@@ -43,8 +44,12 @@ internal object CtcDecode {
             if (base + d > arr.size) break
             var best = 0
             var bestV = arr[base]
+            var rowSum = arr[base]
+            var rowMin = arr[base]
             for (c in 1 until d) {
                 val v = arr[base + c]
+                rowSum += v
+                if (v < rowMin) rowMin = v
                 if (v > bestV) {
                     bestV = v
                     best = c
@@ -56,9 +61,7 @@ internal object CtcDecode {
                 } else {
                     val ch = dictionary[best]
                     sb.append(if (ch == SPACE_TOKEN) " " else ch)
-                    var s = 0.0
-                    for (c in 0 until d) s += Math.exp((arr[base + c] - bestV).toDouble())
-                    logpSum += -Math.log(s)
+                    logpSum += logProbability(arr, base, d, bestV, rowMin, rowSum)
                     nChars++
                 }
             }
@@ -66,5 +69,24 @@ internal object CtcDecode {
         }
         val prob = if (nChars > 0) Math.exp(logpSum / nChars).toFloat().coerceIn(0f, 1f) else 0f
         return sb.toString() to prob
+    }
+
+    /**
+     * Log-probability of the winning class at one timestep.
+     *
+     * A session's output is either raw logits or, when the exported graph ends in softmax,
+     * already-normalised probabilities - the bundled int8 model emits logits, PP-OCRv5 emits
+     * probabilities. The two need opposite treatment, and getting it wrong fails silently:
+     * a log-softmax over a probability row shrinks every confidence to roughly 1/d, so the
+     * caller's minProb filter discards every line and OCR appears to read nothing at all.
+     * The convention is recognised from the row itself - non-negative, at most 1, summing
+     * to 1 - not from which model produced it.
+     */
+    private fun logProbability(arr: FloatArray, base: Int, d: Int, best: Float, rowMin: Float, rowSum: Float): Double {
+        val looksNormalised = rowMin >= 0f && best <= 1f && kotlin.math.abs(rowSum - 1f) <= 0.02f
+        if (looksNormalised) return Math.log(best.toDouble().coerceAtLeast(1e-12))
+        var s = 0.0
+        for (c in 0 until d) s += Math.exp((arr[base + c] - best).toDouble())
+        return -Math.log(s)
     }
 }

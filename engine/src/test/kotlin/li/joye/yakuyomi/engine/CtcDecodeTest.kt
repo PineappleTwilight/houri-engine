@@ -96,6 +96,28 @@ class CtcDecodeTest {
     }
 
     @Test
+    fun alreadySoftmaxedOutputKeepsItsOwnProbabilityScale() {
+        // PP-OCRv5's exported graph ends in Softmax, so its rows are probabilities, not logits.
+        // Decoding them with the logit formula divided every confidence by roughly d, and the
+        // minProb filter then discarded every line: OCR read nothing at all.
+        val d = 6
+        val raw = logits(2, d, intArrayOf(2, 3))
+        val probs = FloatArray(2 * d)
+        for (ti in 0 until 2) {
+            val base = ti * d
+            val max = (0 until d).maxOf { raw[base + it] }
+            var sum = 0.0
+            for (c in 0 until d) sum += exp((raw[base + c] - max).toDouble())
+            for (c in 0 until d) probs[base + c] = (exp((raw[base + c] - max).toDouble()) / sum).toFloat()
+        }
+        val (text, prob) = CtcDecode.greedy(probs, 2, d, paddleDict)
+        assertEquals("日本", text)
+        // The winning class's own probability is ~1.0 here; the logit formula answered ~1/d
+        // for the same row, which is exactly what the filter threw away.
+        assertTrue("expected the normalised confidence, got $prob", prob > 0.9f)
+    }
+
+    @Test
     fun softmaxReferenceMatchesTheMeanLogProb() {
         // Independent recomputation: mean over the two emitted timesteps of
         // -log(sum(exp(logit - max))). Both timesteps emit a character here, so the divisor is 2.

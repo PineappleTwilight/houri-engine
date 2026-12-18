@@ -31,6 +31,10 @@ data class ModelSet(
             // PP-OCRv5 is tried first: when both it and the bundled int8 model are installed, a
             // plain "first match wins" would pick whichever the filesystem happened to list first,
             // silently switching the reader between models. loadAlphabet keys off the same choice.
+            // The order itself is decided by coverage: a CTC model cannot emit a character outside
+            // its dictionary, and PP-OCRv5's covers 15,702 kanji against the bundled model's 12,821
+            // (URO + extension blocks). The bundled model scored better on the one hand-lettered
+            // accuracy fixture, but that page's own notes say one page is not grounds for the choice.
             val ocr = find(".onnx", "ppocr", "ocrv5") ?: find(".onnx", "ocr") ?: return null
             val detNcnn = find(".param", "dbnet") ?: return null
             val aotNcnn = find(".param", "aot") ?: return null
