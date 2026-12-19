@@ -132,8 +132,14 @@ class Detector(
         // db ch0 = raw logits -> sigmoid -> prob (ctd out0 already sigmoid, DBNet not); grid = rectangle inW x inH
         val prob = FloatArray(area)
         for (i in 0 until area) prob[i] = 1f / (1f + exp(-db[i]))
+        // Text mass comes from the mask output, not the binarized probability map. The map is the
+        // shrunk text kernel: on a page whose glyphs are small relative to the input it barely
+        // crosses dbBinThreshold, so counting it reported mass 0.000 for pages that visibly carry
+        // text and the dense-page rescue never fired. The mask is the segmentation output (already
+        // sigmoid) and measures the strokes themselves.
         var above = 0
-        for (i in 0 until area) if (prob[i] > cfg.dbBinThreshold) above++
+        val maskArea = mw * mh
+        for (i in 0 until maskArea) if (mask[i] > 0.5f) above++
         val raw = linesFromProbMap(
             prob, inW, inH, pre.ratio, page.width, page.height,
             cfg.dbBinThreshold, cfg.dbBoxThreshold, cfg.dbUnclipRatio,
@@ -148,7 +154,7 @@ class Detector(
             gridW = inW,
             gridH = inH,
             ratio = pre.ratio,
-            massFraction = above.toFloat() / area.toFloat(),
+            massFraction = if (maskArea > 0) above.toFloat() / maskArea.toFloat() else 0f,
         )
     }
 

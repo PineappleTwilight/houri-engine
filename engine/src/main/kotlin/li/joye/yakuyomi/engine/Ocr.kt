@@ -121,14 +121,46 @@ class Ocr(
 
     /** Single-line OCR: crop -> preprocess -> CTC -> fill text. Thread-safe: only writes own line, session.run can be concurrent, rest is local/read-only. */
     private fun recognizeOne(page: Bitmap, line: TextLine, inputName: String, bicubic: Boolean) {
+        val basePad = if (cfg.stripPad > 0) stripPadFor(line.quad) else 0
+        var best = readLine(page, line, inputName, bicubic, basePad, invert = false)
+        if (OcrRetryPolicy.shouldRetry(best.text, best.prob, cfg.minProb)) {
+            // A failed read is re-run with every cheap variation this one recognizer offers
+            // and the most confident answer wins (see OcrRetryPolicy):
+            //  - a wider crop, for a box that clips a glyph edge;
+            //  - an inverted crop, for white-on-black text (dark strips only);
+            //  - the other warp interpolation, since bicubic recovers small kana but
+            //    bilinear matches the mostly-clean input the model was trained on.
+            val attempts = buildList {
+                val retryPad = OcrRetryPolicy.retryPad(basePad, shortestSide(line.quad))
+                if (retryPad > basePad) add(readLine(page, line, inputName, bicubic, retryPad, invert = false))
+                if (OcrRetryPolicy.shouldTryInverted(best.meanLum)) add(readLine(page, line, inputName, bicubic, basePad, invert = true))
+                add(readLine(page, line, inputName, !bicubic, basePad, invert = false))
+            }
+            for (candidate in attempts) {
+                if (OcrRetryPolicy.better(best.prob, candidate.prob)) best = candidate
+            }
+        }
+        if (best.prob >= cfg.minProb) line.text = best.text // Low-confidence misread -> discard
+    }
+
+    private class LineRead(val text: String, val prob: Float, val meanLum: Float)
+
+    /** One warp + forward + CTC decode of [line] with [pad] px added to each side of the crop. */
+    private fun readLine(page: Bitmap, line: TextLine, inputName: String, bicubic: Boolean, pad: Int, invert: Boolean): LineRead {
         // First expand, then sortPnts: sortPnts determines point order for warp, expand then sort avoids disorder (expansion itself does not change vertical/horizontal determination).
-        val quad = if (cfg.stripPad > 0) expandQuad(line.quad, stripPadFor(line.quad), page.width, page.height) else line.quad
+        val quad = if (pad > 0) expandQuad(line.quad, pad, page.width, page.height) else line.quad
         val (ordered, isV) = sortPnts(quad)
         line.direction = if (isV) "v" else "h"
-        val strip = transformedRegion(page, ordered, isV, cfg.textHeight, bicubic) ?: return
+        var strip = transformedRegion(page, ordered, isV, cfg.textHeight, bicubic) ?: return LineRead("", 0f, 255f)
         if (cfg.ignoreBubble in 1..50 && isIgnore(strip, cfg.ignoreBubble)) {
             strip.recycle()  // Colored / non-bubble SFX text -> skip
-            return
+            return LineRead("", 0f, 255f)
+        }
+        val meanLum = meanLuminance(strip)
+        if (invert) {
+            val inverted = invertBitmap(strip)
+            strip.recycle()
+            strip = inverted
         }
         try {
             stripToTensor(strip).use { input ->
@@ -136,14 +168,64 @@ class Ocr(
                     val logits = resolveLogits(res)
                         ?: throw IllegalStateException("No tensor output (session reported ${res.size()} output(s))")
                     val (text, prob) = ctcDecode(logits)
-                    if (prob >= cfg.minProb) line.text = text  // Low-confidence misread -> discard
+                    return LineRead(text, prob, meanLum)
                 }
             }
         } catch (t: Throwable) {
             Log.w(TAG, "OCR single-line failed: ${t.message}")
+            return LineRead("", 0f, meanLum)
         } finally {
             strip.recycle()
         }
+    }
+
+    /** Rec.601 mean luminance of the strip, sampled coarsely - it only feeds a dark/light decision. */
+    private fun meanLuminance(strip: Bitmap): Float {
+        val w = strip.width
+        val h = strip.height
+        if (w <= 0 || h <= 0) return 255f
+        val stepX = (w / 64).coerceAtLeast(1)
+        val stepY = (h / 16).coerceAtLeast(1)
+        var sum = 0.0
+        var n = 0
+        val row = IntArray(w)
+        var y = 0
+        while (y < h) {
+            strip.getPixels(row, 0, w, 0, y, w, 1)
+            var x = 0
+            while (x < w) {
+                val p = row[x]
+                sum += 0.299 * ((p shr 16) and 0xFF) + 0.587 * ((p shr 8) and 0xFF) + 0.114 * (p and 0xFF)
+                n++
+                x += stepX
+            }
+            y += stepY
+        }
+        return if (n > 0) (sum / n).toFloat() else 255f
+    }
+
+    /** Fresh inverted copy (ARGB inverted, alpha kept); the caller recycles the source. */
+    private fun invertBitmap(src: Bitmap): Bitmap {
+        val w = src.width
+        val h = src.height
+        val px = IntArray(w * h)
+        src.getPixels(px, 0, w, 0, 0, w, h)
+        for (i in px.indices) {
+            val p = px[i]
+            px[i] = (p and 0xFF000000.toInt()) or
+                ((255 - ((p shr 16) and 0xFF)) shl 16) or
+                ((255 - ((p shr 8) and 0xFF)) shl 8) or
+                (255 - (p and 0xFF))
+        }
+        return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    /** Short side of the quad's bounding rect - the text's thickness. */
+    private fun shortestSide(quad: List<Pt>): Float {
+        if (quad.isEmpty()) return 0f
+        val w = quad.maxOf { it.x } - quad.minOf { it.x }
+        val h = quad.maxOf { it.y } - quad.minOf { it.y }
+        return minOf(w, h)
     }
 
     /**

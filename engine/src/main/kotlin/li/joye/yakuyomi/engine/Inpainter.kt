@@ -39,6 +39,9 @@ class Inpainter(
         val w = page.width
         val h = page.height
         val result = page.copy(Bitmap.Config.ARGB_8888, true)
+        // The renderer runs after this erased the glyphs, so the ink colour has to be read now,
+        // from the page as it still is - see TextRegion.inkColor.
+        sampleInkColors(regions, page, textMask, w, h)
         // Mask = entire "expanded text box" of translation regions (see buildSegMask): new translated text (especially long LTR text in vertical boxes rotated 90°) must have clean background at its landing spot.
         val maskPx = buildSegMask(regions, textMask, w, h, render)
 
@@ -96,11 +99,42 @@ class Inpainter(
         }
         val maskBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         maskBmp.setPixels(aotMask, 0, w, 0, 0, w, h)
-        val aotResult = try { runWholeAot(page, maskBmp, w, h) } catch (t: Throwable) { Log.w(TAG, "AOT failed, keeping boxfill fallback", t); null }
-        if (aotResult != null) {
-            compositePixels(result, aotMask, aotResult)
+        // Whole page or local patches: the whole-page pass squeezes the page into 768², which
+        // blurs the context a small bubble needs. The planner owns that decision (pure, harnessed).
+        val plan = InpaintPatchPlanner.plan(
+            boxes = artRegions.map { r ->
+                val b = maskBox(r, render, w, h)
+                InpaintPatchPlanner.Box(b.x0, b.y0, b.x1, b.y1)
+            },
+            pageW = w,
+            pageH = h,
+        )
+        var healed = false
+        if (plan.wholePage) {
+            val aotResult = try {
+                runWholeAot(page, maskBmp, w, h)
+            } catch (t: Throwable) {
+                Log.w(TAG, "AOT failed, keeping boxfill fallback", t)
+                null
+            }
+            if (aotResult != null) {
+                compositePixels(result, aotMask, aotResult)
+                healed = true
+            }
         } else {
-            // AOT failed: flat-fill only the remaining art regions; uniform fills stay untouched (never worse).
+            for (patch in plan.patches) {
+                val win = try {
+                    runAotPatch(page, maskBmp, patch)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "AOT patch ${patch.width}x${patch.height} failed: ${t.message}", t)
+                    null
+                } ?: continue
+                compositePixels(result, aotMask, win)
+                healed = true
+            }
+        }
+        if (!healed) {
+            // AOT failed everywhere: flat-fill only the remaining art regions; uniform fills stay untouched (never worse).
             val fresh = IntArray(w * h); result.getPixels(fresh, 0, w, 0, 0, w, h)
             for (r in artRegions) {
                 val s = bgStats(fresh, tightPx, r, w, h)
@@ -199,6 +233,49 @@ class Inpainter(
             }
         }
         return mask
+    }
+
+    /**
+     * Mean ink colour per region, sampled from the original page through the stroke mask.
+     *
+     * Only pixels the detector calls glyph strokes and that fall inside the region's box are
+     * averaged, so the bubble's paper and the surrounding art do not wash the colour out. A
+     * region with fewer than [MIN_INK_PIXELS] stroke pixels keeps [TextRegion.inkColor] at 0 -
+     * "not sampled" - and the renderer falls back to its background-luminance rule.
+     */
+    private fun sampleInkColors(regions: List<TextRegion>, page: Bitmap, textMask: Bitmap, w: Int, h: Int) {
+        if (regions.isEmpty()) return
+        val px = IntArray(w * h)
+        page.getPixels(px, 0, w, 0, 0, w, h)
+        val mask = IntArray(w * h)
+        textMask.getPixels(mask, 0, w, 0, 0, w, h)
+        for (region in regions) {
+            val x0 = region.x0.toInt().coerceIn(0, w - 1)
+            val y0 = region.y0.toInt().coerceIn(0, h - 1)
+            val x1 = region.x1.toInt().coerceIn(x0 + 1, w)
+            val y1 = region.y1.toInt().coerceIn(y0 + 1, h)
+            var sr = 0L
+            var sg = 0L
+            var sb = 0L
+            var n = 0
+            for (y in y0 until y1) {
+                val row = y * w
+                for (x in x0 until x1) {
+                    if ((mask[row + x] and 0xFF) <= 127) continue
+                    val p = px[row + x]
+                    sr += (p shr 16) and 0xFF
+                    sg += (p shr 8) and 0xFF
+                    sb += p and 0xFF
+                    n++
+                }
+            }
+            if (n >= MIN_INK_PIXELS) {
+                region.inkColor = (0xFF shl 24) or
+                    ((sr / n).toInt() shl 16) or
+                    ((sg / n).toInt() shl 8) or
+                    (sb / n).toInt()
+            }
+        }
     }
 
     private fun countMaskIn(mask: IntArray, w: Int, h: Int, b: RegionRect): Int {
@@ -339,8 +416,32 @@ class Inpainter(
 
     private class WinOut(val x0: Int, val y0: Int, val ww: Int, val wh: Int, val px: IntArray)
 
-    private fun runWholeAot(page: Bitmap, maskBmp: Bitmap, w: Int, h: Int): WinOut? {
-        val t = cfg.tileSize
+    private fun runWholeAot(page: Bitmap, maskBmp: Bitmap, w: Int, h: Int): WinOut? =
+        runAot(page, maskBmp, w, h, cfg.tileSize, 0, 0)
+
+    /**
+     * One AOT forward over a local patch of the page. The patch is letterboxed into its own
+     * square sized to its longest side, so a bubble-sized patch is reconstructed near the
+     * page's own resolution instead of at the whole page's squeezed scale.
+     */
+    private fun runAotPatch(page: Bitmap, maskBmp: Bitmap, patch: InpaintPatchPlanner.Patch): WinOut? {
+        val pw = patch.width
+        val ph = patch.height
+        if (pw <= 0 || ph <= 0) return null
+        val pageCrop = Bitmap.createBitmap(page, patch.x0, patch.y0, pw, ph)
+        val maskCrop = Bitmap.createBitmap(maskBmp, patch.x0, patch.y0, pw, ph)
+        val longest = maxOf(pw, ph)
+        val tile = ((longest + InpaintPatchPlanner.ALIGN - 1) / InpaintPatchPlanner.ALIGN * InpaintPatchPlanner.ALIGN)
+            .coerceIn(128, cfg.tileSize)
+        return try {
+            runAot(pageCrop, maskCrop, pw, ph, tile, patch.x0, patch.y0)
+        } finally {
+            pageCrop.recycle()
+            maskCrop.recycle()
+        }
+    }
+
+    private fun runAot(page: Bitmap, maskBmp: Bitmap, w: Int, h: Int, t: Int, originX: Int, originY: Int): WinOut? {
         val imgScaled: Bitmap
         val maskScaled: Bitmap
         if (cfg.preserveAspect) {
@@ -362,7 +463,7 @@ class Inpainter(
             resWin.getPixels(px, 0, w, 0, 0, w, h)
             if (resWin !== resScaled) resScaled.recycle()
             resWin.recycle()
-            WinOut(0, 0, w, h, px)
+            WinOut(originX, originY, w, h, px)
         } catch (t2: Throwable) {
             Log.w(TAG, "AOT inpaint failed: ${t2.message}"); null
         } finally {
@@ -472,5 +573,8 @@ class Inpainter(
         private const val TAG = "Inpainter"
 
         private const val MIN_GLYPH_PIXELS = 16
+
+        /** Below this many stroke pixels a region's ink colour is left unsampled. */
+        private const val MIN_INK_PIXELS = 8
     }
 }

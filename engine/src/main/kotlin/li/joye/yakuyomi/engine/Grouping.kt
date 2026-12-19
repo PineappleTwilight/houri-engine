@@ -45,6 +45,13 @@ class TextRegion(
     var dbgStd: Float = -1f
     var dbgWhite: Float = -1f
 
+    /**
+     * Mean colour of this region's glyph ink on the *original* page (ARGB, 0 = not sampled),
+     * read by [Inpainter] through the stroke mask before anything is erased. The renderer uses
+     * it to keep coloured lettering and to choose an outline that contrasts with the paper.
+     */
+    var inkColor: Int = 0
+
     /** Merged source text (lines already sorted in reading order). Japanese has no spaces, directly concatenated. */
     val sourceText: String get() = lines.joinToString("") { it.text }
 

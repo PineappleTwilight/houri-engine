@@ -5,11 +5,16 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /** Layout direction. AUTO = based on content (CJK vertical, pure alphanumerics horizontal), corresponds to m-i-t config direction:auto. */
 enum class TextOrientation { VERTICAL, HORIZONTAL, AUTO }
@@ -74,9 +79,18 @@ object Renderer {
             val rotate = abs(region.angle) >= 1f
             val x0: Float; val y0: Float; val x1: Float; val y1: Float
             if (rotate) {
-                x0 = region.cx - region.boxW / 2f; y0 = region.cy - region.boxH / 2f
-                x1 = region.cx + region.boxW / 2f; y1 = region.cy + region.boxH / 2f
-                canvas.save(); canvas.rotate(region.angle, region.cx, region.cy)
+                // A TextRegion built from lines alone (the mtl spine's native adapter) carries no
+                // oriented box - only cx/cy/boxW/boxH defaults of 0. Rotating and typesetting in
+                // that zero box drew every tilted line at fontSizeMin in the page corner, so
+                // derive the box from the lines whenever the caller did not supply one.
+                val box = if (region.boxW > 0f && region.boxH > 0f) {
+                    floatArrayOf(region.cx, region.cy, region.boxW, region.boxH)
+                } else {
+                    orientedBoxOf(region)
+                }
+                x0 = box[0] - box[2] / 2f; y0 = box[1] - box[3] / 2f
+                x1 = box[0] + box[2] / 2f; y1 = box[1] + box[3] / 2f
+                canvas.save(); canvas.rotate(region.angle, box[0], box[1])
             } else {
                 x0 = region.x0; y0 = region.y0; x1 = region.x1; y1 = region.y1
             }
@@ -92,7 +106,13 @@ object Renderer {
     private fun originalFontSize(region: TextRegion): Int {
         val thicknesses = ArrayList<Float>()
         for (line in region.lines) {
-            val q = line.tightQuad ?: line.quad
+            // The *unclipped* rect is the glyph box, not the tight one. DBNet's probability map
+            // is the text kernel - the annotation shrunk by the training shrink ratio - and
+            // unclip(2.3) is the inverse of that shrink, so it lands back on the glyph size.
+            // Checked against the model's own stroke mask on real pages: unclipped short sides
+            // 19/22/26 px where the strokes measure 16/21/26, while the kernel measures 5-8 px.
+            // Anchoring on the kernel capped every translation at fontSizeMin.
+            val q = line.quad
             if (q.size < 4) continue
             fun mid(a: Pt, b: Pt) = Pt(((a.x + b.x) / 2f).toInt().toFloat(), ((a.y + b.y) / 2f).toInt().toFloat())
             val hx = mid(q[0], q[1]).x - mid(q[2], q[3]).x
@@ -113,15 +133,56 @@ object Renderer {
         return sortedUse[sortedUse.size / 2].roundToInt()
     }
 
-    /** Text color (fill, outline): auto = pick from background luminance after inpaint (dark bg white text, light bg black text, aligned with parity auto_colors); mono = black text white outline; other = fixed color. */
+    /**
+     * De-rotated box of a region's lines: centre = the lines' mean corner, width/height = the
+     * axis-aligned extent after rotating every corner by -[TextRegion.angle]. This is the same
+     * geometry [Grouping] computes for the regions it builds itself; a region assembled from
+     * lines alone (the mtl spine's native adapter) has no stored box, so derive it.
+     */
+    private fun orientedBoxOf(region: TextRegion): FloatArray {
+        val pts = region.lines.flatMap { it.quad }
+        if (pts.isEmpty()) {
+            return floatArrayOf(region.cx, region.cy, region.x1 - region.x0, region.y1 - region.y0)
+        }
+        val cx = pts.map { it.x }.average().toFloat()
+        val cy = pts.map { it.y }.average().toFloat()
+        val rad = Math.toRadians(-region.angle.toDouble())
+        val cos = cos(rad).toFloat()
+        val sin = sin(rad).toFloat()
+        var minX = Float.MAX_VALUE
+        var maxX = -Float.MAX_VALUE
+        var minY = Float.MAX_VALUE
+        var maxY = -Float.MAX_VALUE
+        for (p in pts) {
+            val dx = p.x - cx
+            val dy = p.y - cy
+            val rx = dx * cos - dy * sin
+            val ry = dx * sin + dy * cos
+            if (rx < minX) minX = rx
+            if (rx > maxX) maxX = rx
+            if (ry < minY) minY = ry
+            if (ry > maxY) maxY = ry
+        }
+        return floatArrayOf(cx, cy, maxX - minX, maxY - minY)
+    }
+
+    /** Text color (fill, outline): auto = from the original ink colour and the background after inpaint; mono = black text white outline; other = fixed color. */
     private fun textColors(page: Bitmap, r: TextRegion, cfg: RenderConfig): Pair<Int, Int> {
         if (cfg.colorMode == "mono") return Color.BLACK to Color.WHITE
-        // User-specified fixed text color (default pure black): outline still determined by background luminance to ensure readability on any background.
-        if (cfg.colorMode != "auto") return cfg.fixedTextColor to (if (bgLuminance(page, r.x0, r.y0, r.x1, r.y1) < cfg.bgDark) Color.WHITE else Color.BLACK)
-        // On art (lama-reconstructed busy background): always black text + thick white outline. Outline frames text, readable on any busy background (aligned with m-i-t).
-        if (r.onArt) return Color.BLACK to Color.WHITE
         val lum = bgLuminance(page, r.x0, r.y0, r.x1, r.y1)
-        return if (lum < cfg.bgDark) Color.WHITE to Color.BLACK else Color.BLACK to Color.WHITE
+        if (cfg.colorMode == "auto") {
+            // On art (busy reconstructed background): always black text + thick white outline, aligned with m-i-t.
+            if (r.onArt) return Color.BLACK to Color.WHITE
+            val ink = if (r.inkColor != 0) TextColorPolicy.Rgb.of(r.inkColor) else null
+            // Only the background's luminance is known here; a grey of that luminance is all
+            // the policy looks at for the outline decision.
+            val v = lum.toInt().coerceIn(0, 255)
+            val bg = TextColorPolicy.Rgb(v, v, v)
+            val choice = if (ink != null) TextColorPolicy.decide(ink, bg) else TextColorPolicy.decideByBackground(bg, cfg.bgDark)
+            return choice.text.argb to choice.outline.argb
+        }
+        // User-specified fixed text color (default pure black): outline still determined by background luminance to ensure readability on any background.
+        return cfg.fixedTextColor to (if (lum < cfg.bgDark) Color.WHITE else Color.BLACK)
     }
 
     /** Average luminance of background after inpaint inside the text box (Rec.601). */
@@ -146,11 +207,6 @@ object Renderer {
     private fun isCjk(text: String): Boolean = text.any {
         val o = it.code
         o in 0x3040..0x30FF || o in 0x4E00..0x9FFF || o in 0x3400..0x4DBF || o in 0xFF00..0xFFEF
-    }
-
-    private fun isRtl(text: String): Boolean = text.any {
-        val o = it.code
-        o in 0x0590..0x08FF || o in 0xFB1D..0xFDFF || o in 0xFE70..0xFEFF
     }
 
     /**
@@ -283,6 +339,19 @@ object Renderer {
         canvas.restore()
     }
 
+    /**
+     * Horizontal typesetting through Android's own text layout.
+     *
+     * [StaticLayout] is the same engine every Android app renders text with: it runs bidi,
+     * shaping, kerning, CJK line breaking and whitespace collapsing, and it centres each line
+     * inside the width it is given. The hand-rolled cell loop this replaces measured raw
+     * character advances, so it had none of those - and it was also why a mixed
+     * Latin/Japanese line wrapped differently from every other text surface on the device.
+     *
+     * The size search is the reader-visible half: the largest size whose laid-out block still
+     * fits the region box (width and height), bounded above by the original glyph size. The
+     * outline is a second layout drawn with the stroke paint first.
+     */
     private fun drawHorizontal(canvas: Canvas, x0: Float, y0: Float, x1: Float, y1: Float, text: String, fill: Paint, stroke: Paint, cfg: RenderConfig, onArt: Boolean = false, originalSize: Int = 0, halo: Boolean = true) {
         val aspect = if ((x1 - x0) > 1f) (y1 - y0) / (x1 - x0) else 1f
         val portrait = !onArt && aspect > 2.5f && !isCjk(text)
@@ -290,66 +359,72 @@ object Renderer {
         val roomH = if (portrait) (x1 - x0) else (y1 - y0)
         val bw = wrapW * cfg.expandW
         val rowRoom = roomH * cfg.expandH
-        var size = cfg.fontSizeMin
-        var lines = listOf(text)
+        if (bw < 4f || rowRoom < 4f) return
         val cap = if (originalSize > 0) minOf(cfg.fontSizeMax, originalSize) else cfg.fontSizeMax
-        var s = min(rowRoom.toInt(), cap)
+        val capScaled = maxOf(cfg.fontSizeMin, (cap * cfg.fontScale).roundToInt())
+
+        val fillPaint = TextPaint(fill)
+        val strokePaint = TextPaint(stroke)
+        var size = 0
+        var layoutW = 0
+        var fillLayout: StaticLayout? = null
+        var s = min(rowRoom.toInt(), capScaled)
         while (s >= cfg.fontSizeMin) {
-            fill.textSize = s.toFloat()
-            val trimW = if (bw < s * 8f) cfg.rowTrim * s * 0.3f else cfg.rowTrim * s.toFloat()
-            val ls = wrapForHorizontal(text, fill, (bw - trimW).coerceAtLeast(s * 2f), cfg)
-            val maxW = ls.maxOfOrNull { fill.measureText(it) } ?: 0f
-            if (ls.size * s * 1.18f <= rowRoom && maxW <= bw) { size = s; lines = ls; break }
+            val trim = if (bw < s * 8f) cfg.rowTrim * s * 0.3f else cfg.rowTrim * s.toFloat()
+            val lw = ceil((bw - trim).coerceAtLeast(s * 2f)).toInt()
+            fillPaint.textSize = s.toFloat()
+            val candidate = layoutFor(text, fillPaint, lw, cfg)
+            if (candidate.height <= rowRoom && maxLineWidth(candidate) <= bw) {
+                size = s
+                layoutW = lw
+                fillLayout = candidate
+                break
+            }
             s--
         }
-        size = maxOf(cfg.fontSizeMin, (size * cfg.fontScale).roundToInt())
-        fill.textSize = size.toFloat(); stroke.textSize = size.toFloat()
-        stroke.strokeWidth = if (halo) strokeWidthFor(size, onArt, cfg) else 0f
-        val border = cfg.fontBorder && halo
-        val finalTrim = if (bw < size * 8f) cfg.rowTrim * size * 0.3f else cfg.rowTrim * size.toFloat()
-        lines = wrapForHorizontal(text, fill, (bw - finalTrim).coerceAtLeast(size * 2f), cfg)
-        var lh = size * 1.18f
-        if (lines.size * lh > rowRoom || lines.any { fill.measureText(it) > bw }) {
-            for (emergency in (size - 1) downTo 7) {
-                fill.textSize = emergency.toFloat()
-                val trimE = if (bw < emergency * 8f) cfg.rowTrim * emergency * 0.3f else cfg.rowTrim * emergency.toFloat()
-                val cand = wrapForHorizontal(text, fill, (bw - trimE).coerceAtLeast(emergency * 2f), cfg)
-                val maxW = cand.maxOfOrNull { fill.measureText(it) } ?: 0f
-                if (cand.size * emergency * 1.18f <= rowRoom && maxW <= bw) {
+        if (fillLayout == null) {
+            // Emergency fit: below the configured minimum, still inside the box rather than
+            // overflowing the bubble.
+            for (emergency in (cfg.fontSizeMin - 1) downTo 7) {
+                val trim = if (bw < emergency * 8f) cfg.rowTrim * emergency * 0.3f else cfg.rowTrim * emergency.toFloat()
+                val lw = ceil((bw - trim).coerceAtLeast(emergency * 2f)).toInt()
+                fillPaint.textSize = emergency.toFloat()
+                val candidate = layoutFor(text, fillPaint, lw, cfg)
+                if (candidate.height <= rowRoom && maxLineWidth(candidate) <= bw) {
                     size = emergency
-                    lines = cand
-                    lh = size * 1.18f
-                    fill.textSize = size.toFloat(); stroke.textSize = size.toFloat()
-                    stroke.strokeWidth = if (halo) strokeWidthFor(size, onArt, cfg) else 0f
+                    layoutW = lw
+                    fillLayout = candidate
                     break
                 }
             }
         }
-        if (portrait) {
-            canvas.save()
-            canvas.rotate(90f, (x0 + x1) / 2f, (y0 + y1) / 2f)
-        }
-        val mirrorRtl = cfg.rtlSupport && isRtl(text)
-        val tcx = (x0 + x1) / 2f
-        // First baseline = block top + real ascent (not a hardcoded 0.82em, which is wrong for
-        // every typeface but Roboto and leaves text sitting low), minus half the outline so a
-        // thick on-art halo cannot spill past the bubble edge.
-        val fm = fill.fontMetrics
-        val firstBaseline = (y0 + y1) / 2f - lines.size * lh / 2f + (-fm.ascent) - stroke.strokeWidth / 2f
-        var baseline = firstBaseline
-        for (ln in lines) {
-            val display = if (mirrorRtl) "\u202B$ln\u202C" else ln
-            val tx = tcx - fill.measureText(ln) / 2f
-            if (border) canvas.drawText(display, tx, baseline, stroke)
-            canvas.drawText(display, tx, baseline, fill)
-            baseline += lh
-        }
-        if (portrait) canvas.restore()
+        val finalLayout = fillLayout ?: return
+
+        strokePaint.textSize = size.toFloat()
+        strokePaint.strokeWidth = if (halo) strokeWidthFor(size, onArt, cfg) else 0f
+        val strokeLayout = if (cfg.fontBorder && halo) layoutFor(text, strokePaint, layoutW, cfg) else null
+
+        val cx = (x0 + x1) / 2f
+        val cy = (y0 + y1) / 2f
+        canvas.save()
+        if (portrait) canvas.rotate(90f, cx, cy)
+        canvas.translate(cx - layoutW / 2f, cy - finalLayout.height / 2f)
+        strokeLayout?.draw(canvas)
+        finalLayout.draw(canvas)
+        canvas.restore()
     }
 
-    private fun wrapForHorizontal(text: String, paint: Paint, maxW: Float, cfg: RenderConfig): List<String> {
-        if (cfg.rtlSupport && isRtl(text)) return wrapCjk(text, paint, maxW)
-        return wrapCjk(text, paint, maxW)
+    private fun layoutFor(text: String, paint: TextPaint, width: Int, cfg: RenderConfig): StaticLayout =
+        StaticLayout.Builder.obtain(text, 0, text.length, paint, width.coerceAtLeast(1))
+            .setAlignment(Layout.Alignment.ALIGN_CENTER)
+            .setIncludePad(false)
+            .setLineSpacing(0f, cfg.lineSpacing)
+            .build()
+
+    private fun maxLineWidth(layout: StaticLayout): Float {
+        var max = 0f
+        for (i in 0 until layout.lineCount) max = maxOf(max, layout.getLineWidth(i))
+        return max
     }
 
     private fun drawCharVertical(canvas: Canvas, ch: Char, cx: Float, cyc: Float, fill: Paint, stroke: Paint, border: Boolean) {
@@ -362,43 +437,6 @@ object Renderer {
         if (border) canvas.drawText(s, cx - w / 2f, baseline, stroke)
         canvas.drawText(s, cx - w / 2f, baseline, fill)
         if (rotate) canvas.restore()
-    }
-
-    /**
-     * Wraps text: CJK wraps char-by-char (with line-start kinsoku rule); Latin text only breaks
-     * at whitespace so words are never split mid-word (no "hanging letters"). A single word that
-     * is wider than the box is unavoidably split. '\n' forces a hard break.
-     */
-    private fun wrapCjk(text: String, paint: Paint, maxW: Float): List<String> {
-        val lines = ArrayList<String>()
-        val cur = StringBuilder()
-        var lastSpaceIdx = -1 // index in cur right after the last whitespace (safe break point)
-        for (ch in text) {
-            if (ch == '\n') {
-                lines.add(cur.toString()); cur.clear(); lastSpaceIdx = -1
-                continue
-            }
-            if (cur.isNotEmpty()) {
-                val w = paint.measureText(cur.toString() + ch)
-                // Kinsoku: forbidden start chars (closing punctuation etc.) never start a new line,
-                // even if it slightly overflows.
-                if (w > maxW && ch !in NO_START) {
-                    if (lastSpaceIdx > 0) {
-                        // Break after the last word boundary so whole words stay together.
-                        lines.add(cur.substring(0, lastSpaceIdx))
-                        cur.delete(0, lastSpaceIdx)
-                        lastSpaceIdx = -1
-                    } else {
-                        // No whitespace to break at (CJK or a single over-long word) -> break in place.
-                        lines.add(cur.toString()); cur.clear()
-                    }
-                }
-            }
-            cur.append(ch)
-            if (ch.isWhitespace()) lastSpaceIdx = cur.length // break point right after this space
-        }
-        if (cur.isNotEmpty()) lines.add(cur.toString())
-        return lines
     }
 
     private const val STROKE_RATIO = 0.10f  // Stroke width = font size * this ratio (scales with size)
