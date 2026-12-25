@@ -8,6 +8,8 @@ package li.joye.yakuyomi.engine
 class TextLine(val quad: List<Pt>, val score: Float) {
     var direction: String = "h" // 'h' horizontal / 'v' vertical (determined by OCR sortPnts)
     var text: String = ""        // OCR source text (e.g., Japanese)
+    /** Confidence of the accepted OCR read, 0 when no model has read this line yet. */
+    var confidence: Float = 0f
     var translatedText: String = "" // Translated text (e.g., target language)
 
     /**

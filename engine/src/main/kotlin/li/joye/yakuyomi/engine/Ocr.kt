@@ -140,6 +140,7 @@ class Ocr(
                 if (OcrRetryPolicy.better(best.prob, candidate.prob)) best = candidate
             }
         }
+        line.confidence = best.prob
         if (best.prob >= cfg.minProb) line.text = best.text // Low-confidence misread -> discard
     }
 
